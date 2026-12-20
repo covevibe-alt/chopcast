@@ -3,8 +3,8 @@
 name: update
 on:
   schedule:
-    - cron: "17 4,10,16,22 * * *"   # new GFS run
-    - cron: "*/15 * * * *"          # SIGMETs, pilot reports, airport weather
+    - cron: "29 4,10,16,22 * * *"   # new GFS run
+    - cron: "7,22,37,52 * * * *"          # SIGMETs, pilot reports, airport weather
   workflow_dispatch:
   push: { branches: [main] }
 permissions: { contents: read, pages: write, id-token: write }
@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir -p .cache
           cp .cache/* web/data/ 2>/dev/null || true
-          if [ "${{ github.event.schedule }}" != "*/15 * * * *" ] || [ ! -f web/data/manifest.json ]; then
+          if [ "${{ github.event.schedule }}" != "7,22,37,52 * * * *" ] || [ ! -f web/data/manifest.json ]; then
             python -m chopcast.ingest --out web/data
             rm -f .cache/h*.png && cp web/data/h*.png web/data/manifest.json .cache/
             python -m chopcast.history --out web/data --cache .cache/history || echo "history skipped"
