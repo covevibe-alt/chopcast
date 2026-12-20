@@ -1,0 +1,96 @@
+import numpy as np
+
+from chopcast.ingest import parse_hours, parse_idx, png_gray, regrid_1deg
+from chopcast.turbulence import edr, storm_index
+from chopcast.obs import TB_LEVEL, _ts
+
+
+def test_regrid_keeps_levels_and_thins_lat_lon():
+    a = np.zeros((12, 361, 720))
+    a[3, 10, 4] = 1  # level 3, lat index 10 (-85), lon 2.0 deg east
+    b = regrid_1deg(a)
+    assert b.shape == (12, 181, 360)
+    # lon 2E -> column 182 once longitudes run -180..179
+    assert np.argwhere(b == 1).tolist() == [[3, 5, 182]]
+
+
+def test_regrid_2d():
+    a = np.arange(361 * 720, dtype=float).reshape(361, 720)
+    b = regrid_1deg(a)
+    assert b.shape == (181, 360)
+    assert b[0, 180] == a[0, 0]  # lon 0 sits at column 180
+
+
+def test_parse_idx_byte_ranges():
+    text = "1:0:d=2026122000:UGRD:250 mb:12 hour fcst:\n2:500:d=2026122000:VGRD:250 mb:12 hour fcst:\n3:900:d=2026122000:TMP:250 mb:12 hour fcst:\n"
+    rows = parse_idx(text)
+    assert rows[0] == (0, 499, "UGRD", "250 mb", "12 hour fcst")
+    assert rows[1][:2] == (500, 899)
+    assert rows[2][1] == -1
+
+
+def test_parse_hours():
+    assert parse_hours("0-12:3") == [0, 3, 6, 9, 12]
+    assert parse_hours("6-12") == [6, 9, 12]
+
+
+def _jet(nlat=61, nlon=120):
+    """Idealised jet: westerly peaking at 45N and at 250 hPa, standard-atmosphere-ish thermodynamics."""
+    p = np.array([150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700], float)
+    lat = np.linspace(20, 70, nlat)
+    shape = (len(p), nlat, nlon)
+    prof = np.exp(-((np.log(p) - np.log(250)) / 0.35) ** 2)
+    u = 60 * prof[:, None, None] * np.exp(-((lat - 45) / 6) ** 2)[None, :, None] * np.ones(shape)
+    v = np.zeros(shape)
+    t = (288.15 * (p / 1013.25) ** 0.19)[:, None, None] * np.ones(shape)
+    t = np.maximum(t, 216.65)
+    z = (44330.8 * (1 - (p / 1013.25) ** 0.1903))[:, None, None] * np.ones(shape)
+    return u, v, t, z, p, lat
+
+
+def test_edr_is_bounded_and_peaks_near_the_jet():
+    u, v, t, z, p, lat = _jet()
+    e = edr(u, v, t, z, p, lat, 3.0, 50 / 60)
+    assert e.shape == u.shape and e.dtype == np.float32
+    assert np.all((e >= 0) & (e <= 1))
+    k = list(p).index(250)
+    flank = e[k, np.argmin(abs(lat - 39))].mean()  # strong shear on the jet's flank
+    far = e[k, np.argmin(abs(lat - 65))].mean()  # quiet air far from it
+    assert flank > far
+
+
+def test_storm_index_levels():
+    cape = np.array([0, 400, 1000, 2000.0])
+    rate = np.array([10, 1, 3, 6.0])
+    assert storm_index(cape, rate).tolist() == [0, 1, 2, 3]
+
+
+def test_pirep_words_and_time():
+    assert TB_LEVEL["NEG"] == 0 and TB_LEVEL["MOD"] == 2 and TB_LEVEL["SEV"] == 3
+    assert _ts("2026-12-20T09:25:00.000Z") == 1797758700
+    assert _ts(1797758700) == 1797758700 and _ts("") is None
+
+
+def test_png_roundtrip_is_lossless():
+    import io, os, struct, zlib
+    data = os.urandom(360 * 7)
+    png = png_gray(data)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    w, h = struct.unpack(">II", png[16:24])
+    assert (w, h) == (360, 7)
+    idat = png[png.index(b"IDAT") + 4:png.index(b"IEND") - 8]
+    raw = zlib.decompress(idat)
+    rows = [raw[r * 361 + 1:(r + 1) * 361] for r in range(h)]
+    assert b"".join(rows) == data
+
+
+def test_history_route_stats():
+    import numpy as np
+    from chopcast.history import great_circle, route_stats
+    pts = great_circle((52.3, 4.8), (40.6, -73.8))
+    assert 50 < len(pts) < 60 and all(-80 < lon < 0 for _, lon in pts)
+    plane = np.full((91, 180), 0.1, dtype=np.float32)
+    m, r = route_stats(plane, pts)
+    assert abs(m - 0.1) < 1e-6 and r == 0.0
+    plane[:] = 0.3
+    assert route_stats(plane, pts)[1] == 1.0

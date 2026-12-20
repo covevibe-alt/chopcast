@@ -1,0 +1,46 @@
+# Rebuilds the forecast data and deploys the site to GitHub Pages.
+# GFS runs land ~3.5-5 h after 00/06/12/18 UTC; observations change every few minutes.
+name: update
+on:
+  schedule:
+    - cron: "17 4,10,16,22 * * *"   # new GFS run
+    - cron: "*/15 * * * *"          # SIGMETs, pilot reports, airport weather
+  workflow_dispatch:
+  push: { branches: [main] }
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages, cancel-in-progress: false }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      # forecast grids are cached between runs and only rebuilt when a new GFS cycle is out
+      - uses: actions/cache@v4
+        with: { path: .cache, key: "gfs-${{ github.run_id }}", restore-keys: "gfs-" }
+      - name: Forecast grids
+        run: |
+          mkdir -p .cache
+          cp .cache/* web/data/ 2>/dev/null || true
+          if [ "${{ github.event.schedule }}" != "*/15 * * * *" ] || [ ! -f web/data/manifest.json ]; then
+            python -m chopcast.ingest --out web/data
+            rm -f .cache/h*.png && cp web/data/h*.png web/data/manifest.json .cache/
+            python -m chopcast.history --out web/data --cache .cache/history || echo "history skipped"
+            cp web/data/history.* .cache/ 2>/dev/null || true
+          fi
+      - name: Observations
+        run: |
+          python -m chopcast.obs --out web/data
+          cp web/data/obs.json .cache/   # pilot reports roll over a 6 h window
+          python -m chopcast.radar --out web/data || echo "radar skipped"
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: web }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v4

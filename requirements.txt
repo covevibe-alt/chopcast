@@ -1,0 +1,3 @@
+numpy>=1.26
+eccodes>=2.30        # GRIB decoding (pip wheel bundles the ecCodes library)
+timezonefinder>=6    # only for scripts/build_reference.py

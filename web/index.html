@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chopcast — turbulence forecast for your flight</title>
+<meta name="description" content="See how bumpy your flight is likely to be, minute by minute, from fresh NOAA weather model data.">
+<meta name="claude:search" content="Chopcast is a turbulence forecast for airline flights, like a bumpy-flight predictor. Pick two airports, a departure time and an aircraft to see a minute-by-minute ride chart, a route map, an altitude cross-section, head and tail winds, runway crosswinds, thunderstorms, SIGMET warnings and pilot reports. A second view is a global live map of turbulence and jet stream at any flight level. Dark and light navy dashboard look with green-to-magenta ride colours.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23162033'/%3E%3Cpath d='M5 19c3-6 5-6 7 0s4 6 7 0 5-6 8 0' stroke='%237cc4ff' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#" id="home" aria-label="Chopcast home">
+    <svg viewBox="0 0 40 24" width="40" height="24" aria-hidden="true"><path d="M2 15c4-8 7-8 10 0s6 8 9 0 6-8 9 0 5 6 8 2" /></svg>
+    <span>Chopcast</span>
+  </a>
+  <nav class="tabs" aria-label="Views">
+    <button type="button" data-view="flight" aria-pressed="true">My flight</button>
+    <button type="button" data-view="map" aria-pressed="false">Live map</button>
+  </nav>
+  <button class="theme" id="theme" type="button" aria-label="Switch light or dark theme">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg>
+  </button>
+</header>
+
+<main>
+<div id="view-flight">
+  <section class="intro">
+    <h1>How bumpy will it be?</h1>
+    <p>Pick a flight. Chopcast flies it through the latest weather model run, minute by minute, and tells you where the chop is.</p>
+  </section>
+
+  <form id="form" class="card search" autocomplete="off">
+    <div class="field airport">
+      <label for="from">From</label>
+      <input id="from" placeholder="City, airport or code" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="from-list" aria-autocomplete="list">
+      <ul class="suggest" id="from-list" role="listbox"></ul>
+    </div>
+    <button class="swap" id="swap" type="button" aria-label="Swap airports">⇄</button>
+    <div class="field airport">
+      <label for="to">To</label>
+      <input id="to" placeholder="City, airport or code" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="to-list" aria-autocomplete="list">
+      <ul class="suggest" id="to-list" role="listbox"></ul>
+    </div>
+    <div class="field">
+      <label for="date">Departs (local)</label>
+      <div class="row2">
+        <select id="date"></select>
+        <input id="time" type="time" value="12:00" step="300">
+      </div>
+    </div>
+    <div class="field">
+      <label for="aircraft">Aircraft</label>
+      <select id="aircraft"></select>
+    </div>
+    <button class="go" type="submit" id="go">Forecast</button>
+    <p class="formmsg" id="formmsg" role="status"></p>
+  </form>
+  <div class="saved" id="saved" aria-label="Saved flights"></div>
+
+  <div id="results" hidden>
+    <section class="card verdict" id="verdict"></section>
+
+    <section class="card">
+      <div class="cardhead">
+        <h2>Ride, minute by minute</h2>
+        <div class="legend" id="legend"></div>
+      </div>
+      <div class="chart" id="ridechart"></div>
+      <p class="hint">Hover or drag across the charts to follow the flight on the map.</p>
+    </section>
+
+    <section class="card">
+      <div class="cardhead">
+        <h2>Along the route</h2>
+        <div class="mapctl">
+          <label for="mapfl">Level</label>
+          <select id="mapfl"></select>
+          <span class="layers" id="routelayers"></span>
+        </div>
+      </div>
+      <div class="mapwrap"><canvas id="map" aria-label="Map of the route over the turbulence forecast"></canvas><div class="maptag" id="maptag"></div>
+        <div class="zoom"><button type="button" data-z="0.7" aria-label="Zoom in">+</button><button type="button" data-z="1.4" aria-label="Zoom out">−</button></div></div>
+    </section>
+
+    <section class="card">
+      <div class="cardhead">
+        <h2>Every altitude, all the way</h2>
+        <div class="mapctl">
+          <label for="cruise">Cruise at</label>
+          <select id="cruise"></select>
+        </div>
+      </div>
+      <div class="chart" id="curtain"></div>
+      <div class="levels" id="levelcmp"></div>
+    </section>
+
+    <section class="card" id="history" hidden></section>
+
+    <div class="twocol">
+      <section class="card">
+        <h2>Head or tail wind</h2>
+        <div class="chart" id="windchart"></div>
+        <p class="hint" id="windnote"></p>
+      </section>
+      <section class="card">
+        <h2>Takeoff and landing</h2>
+        <div id="runways"></div>
+      </section>
+    </div>
+
+    <div class="twocol">
+      <section class="card storms" id="storms"></section>
+      <section class="card" id="advisories"></section>
+    </div>
+  </div>
+</div>
+
+<div id="view-map" hidden>
+  <section class="intro slim">
+    <h1>Turbulence right now, and next</h1>
+    <p>The whole globe, any altitude, any hour of the current forecast. Drag to move, scroll or pinch to zoom.</p>
+  </section>
+  <section class="card">
+    <div class="mapbar">
+      <div class="seg" role="group" aria-label="Shading">
+        <button type="button" data-mode="turb" aria-pressed="true">Turbulence</button>
+        <button type="button" data-mode="wind" aria-pressed="false">Jet stream</button>
+      </div>
+      <div class="slider"><label for="gfl">Level <b id="gflv">FL350</b></label><input id="gfl" type="range" min="100" max="450" step="10" value="350"></div>
+      <div class="slider wide"><label for="ghr">Time <b id="ghrv"></b></label><input id="ghr" type="range" min="0" max="16" step="1" value="0"></div>
+      <span class="layers" id="globallayers"></span>
+    </div>
+    <div class="mapwrap big"><canvas id="gmap" aria-label="Global turbulence map"></canvas>
+      <div class="tip maptip" id="gtip" hidden></div>
+      <div class="zoom"><button type="button" data-z="0.7" aria-label="Zoom in">+</button><button type="button" data-z="1.4" aria-label="Zoom out">−</button></div></div>
+    <div class="cardfoot"><div class="legend" id="glegend"></div><span class="hint" id="gnote"></span></div>
+  </section>
+  <section class="card" id="ranking" hidden></section>
+</div>
+
+  <details class="card about">
+    <summary>How Chopcast works</summary>
+    <div class="aboutbody">
+      <p><b>Data.</b> Every six hours NOAA publishes a new run of its Global Forecast System. Chopcast pulls winds, temperatures and heights on twelve pressure levels (roughly 10,000 to 45,000 ft), plus surface wind, convective energy and shower rate, for the next 48 hours in 3-hour steps. Every 15 minutes it also collects SIGMET warnings, pilot reports and airport weather reports from NOAA's Aviation Weather Center.</p>
+      <p><b>Turbulence.</b> Clear-air turbulence lives where wind changes fast with height or across a jet stream. Chopcast computes six classic indicators of that (vertical wind shear, two Ellrod indices, inverse Richardson number, horizontal temperature gradient and the Brown index), turns each into an eddy dissipation rate (EDR) on a common scale, and blends them. The blend is then fitted to NOAA's own Graphical Turbulence Guidance, the product US forecasters and airlines use. EDR is the measure airliners report automatically.</p>
+      <p><b>Your flight.</b> The route is flown along the great circle with a climb, cruise and descent. Each minute it reads turbulence and wind at the aircraft's position, height and time, interpolating between model levels and forecast hours. Wind changes the ground speed, so a headwind pushes everything later. Real flights often take a different track and level to dodge rough air; the cross-section shows what other levels look like.</p>
+      <p><b>History.</b> Each day Chopcast also runs the same turbulence maths on NOAA's analyses of the actual weather (00 and 12 UTC) and keeps the last 30 days for the cruise levels, around FL300 to FL390. That's how it tells you whether a route is rougher or calmer than usual, and which well-known routes have been the bumpiest.</p>
+      <p><b>Radar.</b> Over the United States the map can show live precipitation radar, storm tops and lightning from NOAA's Multi-Radar Multi-Sensor system, updated every 15 minutes. That's what's out there now, not a forecast.</p>
+      <p><b>Aircraft.</b> The same air feels different in different aircraft. Heavier wings per square metre and lower speeds both soften gusts. Chopcast scales the ride by speed ÷ wing loading, relative to an A320.</p>
+      <p><b>What the levels mean.</b> <i>Light</i>: drinks ripple, a slight strain against the seatbelt now and then. <i>Moderate</i>: definite strain against the belt, walking is hard, unsecured objects move. <i>Severe</i>: violent jolts, the aircraft may briefly be out of control, anything loose is thrown around; rare, and usually short. Chopcast uses the same EDR thresholds forecasters use for a mid-size airliner, adjusted for your aircraft.</p>
+      <p><b>Where it comes from.</b> Most bumps are clear-air turbulence near the jet stream, where fast and slow air shear past each other, especially over the North Atlantic, North Pacific, Japan and the eastern US in winter. Thunderstorms make the worst turbulence but are visible on the crew's radar and get avoided. Wind blowing over mountains makes waves that can reach cruise level (Rockies, Andes, Alps, Himalaya). And the climb and descent pass through the bumpy layer near the ground on windy days.</p>
+      <p><b>Is turbulence dangerous?</b> For a seated passenger with a fastened seatbelt, almost never. Airliners are built for loads far beyond anything you'll feel, and injuries nearly always involve people or carts that weren't secured. Keep the belt loosely on whenever you're in your seat, and "moderate" becomes a story, not a problem.</p>
+      <p><b>Limits.</b> It's a global model at half-degree resolution: it can't see mountain waves on a small ridge, the cloud you're inside, or what the crew will do to avoid rough air (they usually do). Use this to set expectations, never to make safety decisions.</p>
+    </div>
+  </details>
+</main>
+
+<footer class="foot">
+  <span id="runinfo">Loading forecast…</span>
+  <span>Weather: NOAA GFS and Aviation Weather Center · Map: Natural Earth · Airports: OurAirports</span>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
