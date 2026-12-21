@@ -114,6 +114,19 @@ WEIGHTS = {"VWS": 1.0, "TI1": 1.3, "TI2": 1.3, "iRi": 1.0, "HTG": 0.6, "BRN": 0.
 # Re-fit with scripts/calibrate.py when the diagnostics or weights change.
 CAL_A, CAL_B = 0.495, 1.096
 
+# Levels below the GTG fit (pressure > LOW_HPA, i.e. 600/650/700 hPa, ~FL140-FL100). No free GTG grids
+# exist there (WAFS on NOMADS and AWC's GTG files are not public), so they are set from two other sources:
+# - in-situ EDR climatology (Sharman & Pearson 2017): 10-20 kft has median EDR 0.076 vs 0.052 at 20-45 kft,
+#   so mid levels are not calmer than cruise and the per-level median stays as it is; the spread of
+#   ln EDR is narrower there (sd 0.557 vs 0.602, ratio 0.93);
+# - pilot reports (1,332 US PIREPs, 2026-12-20/21 vs GFS f003-f009): at 600-700 hPa the diagnostics have
+#   little skill (rank correlation 0.04 vs 0.36 at FL200+) and over-forecast moderate by ~20% relative to
+#   cruise (64% forecast vs 53% reported at the report sites, while aloft the two agree within 2%);
+#   a spread of 0.9 gives 54%.
+# So ln EDR at these levels is pulled towards the level median by LOW_SPREAD. Check with
+# `scripts/calibrate.py --pireps` when more reports are at hand.
+LOW_HPA, LOW_SPREAD = 575.0, 0.9
+
 
 def edr(u, v, t, z, p_hpa, lat, dlon, dlat) -> np.ndarray:
     """Weighted mean of remapped diagnostics -> EDR (m^(2/3) s^-1), shape [level, lat, lon]."""
@@ -124,7 +137,13 @@ def edr(u, v, t, z, p_hpa, lat, dlon, dlat) -> np.ndarray:
         e = remap_to_edr(ds[name], lat)
         acc = e * w if acc is None else acc + e * w
         wsum += w
-    out = np.exp(CAL_A + CAL_B * np.log(np.maximum(acc / wsum, 1e-4)))
+    ln = CAL_A + CAL_B * np.log(np.maximum(acc / wsum, 1e-4))
+    mask = np.broadcast_to((np.abs(lat) <= 80)[:, None], ln.shape[1:])
+    for k, p in enumerate(p_hpa):
+        if p > LOW_HPA:
+            med = np.median(ln[k][mask])
+            ln[k] = med + LOW_SPREAD * (ln[k] - med)
+    out = np.exp(ln)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 

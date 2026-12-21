@@ -1,6 +1,6 @@
 import numpy as np
 
-from chopcast.ingest import parse_hours, parse_idx, png_gray, regrid_1deg
+from chopcast.ingest import parse_hours, parse_idx, png_gray, regrid_1deg, regrid_1deg_max
 from chopcast.turbulence import edr, storm_index
 from chopcast.obs import TB_LEVEL, _ts
 
@@ -19,6 +19,21 @@ def test_regrid_2d():
     b = regrid_1deg(a)
     assert b.shape == (181, 360)
     assert b[0, 180] == a[0, 0]  # lon 0 sits at column 180
+
+
+def test_regrid_max_keeps_lone_storm_cells():
+    a = np.zeros((361, 720), np.uint8)
+    a[101, 3] = 3  # lat -39.5, lon 1.5E: an odd point that plain thinning drops
+    a[200, 719] = 2  # lon 359.5E, lat 10N: shared by 359E and (across the wrap) 0E
+    a[360, 719] = 1  # north pole row, last column
+    b = regrid_1deg_max(a)
+    assert b.shape == (181, 360) and regrid_1deg(a).max() == 0
+    assert b.max() == 3
+    # the cell lands on the 1 deg points within 0.5 deg of it (-40/-39, 1E/2E), not shifted further
+    assert sorted(map(tuple, np.argwhere(b == 3).tolist())) == [(50, 181), (50, 182), (51, 181), (51, 182)]
+    assert b[100, 179] == 2 and b[100, 180] == 2 and b[100, 181] == 0 and b[99, 180] == 0
+    assert b[180, 179] == 1 and b[180, 180] == 1 and b[179, 180] == 0  # the pole row clamps
+    assert np.array_equal(regrid_1deg_max(np.stack([a, a])), np.stack([b, b]))
 
 
 def test_parse_idx_byte_ranges():
@@ -57,6 +72,24 @@ def test_edr_is_bounded_and_peaks_near_the_jet():
     flank = e[k, np.argmin(abs(lat - 39))].mean()  # strong shear on the jet's flank
     far = e[k, np.argmin(abs(lat - 65))].mean()  # quiet air far from it
     assert flank > far
+
+
+def test_low_levels_keep_their_median_with_less_spread():
+    from chopcast import turbulence
+    u, v, t, z, p, lat = _jet()
+    e = edr(u, v, t, z, p, lat, 3.0, 50 / 60)
+    old = turbulence.LOW_SPREAD
+    try:
+        turbulence.LOW_SPREAD = 1.0
+        e1 = edr(u, v, t, z, p, lat, 3.0, 50 / 60)
+    finally:
+        turbulence.LOW_SPREAD = old
+    lo = list(p).index(700)
+    hi = list(p).index(250)
+    assert np.allclose(e[hi], e1[hi])  # GTG-fitted levels untouched
+    sd = lambda x: np.log(np.maximum(x, 1e-4)).std()
+    assert abs(np.median(np.log(e[lo])) - np.median(np.log(e1[lo]))) < 1e-3
+    assert abs(sd(e[lo]) / sd(e1[lo]) - old) < 0.02
 
 
 def test_storm_index_levels():

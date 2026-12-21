@@ -131,6 +131,18 @@ def regrid_1deg(a: np.ndarray) -> np.ndarray:
     return np.roll(a, 180, axis=-1)
 
 
+def regrid_1deg_max(a: np.ndarray) -> np.ndarray:
+    """Like regrid_1deg, but each 1 deg point takes the maximum of the 0.5 deg points within +-0.5 deg
+    (a 3x3 window centred on it, so nothing shifts), for fields where a small strong cell must survive
+    thinning. Rows past the poles are clamped; longitude wraps around."""
+    p = np.concatenate([a[..., :1, :], a, a[..., -1:, :]], axis=-2)  # clamp at the poles
+    p = np.concatenate([p[..., -1:], p, p[..., :1]], axis=-1)  # wrap longitude
+    m = p[..., 0:-2, :]
+    m = np.maximum(np.maximum(m, p[..., 1:-1, :]), p[..., 2:, :])  # 3 rows
+    m = np.maximum(np.maximum(m[..., 0:-2], m[..., 1:-1]), m[..., 2:])  # 3 columns
+    return regrid_1deg(m)
+
+
 def process_hour(run: dt.datetime, fh: int) -> bytes:
     f = fetch_hour(run, fh)
     p = np.array(PRESSURE_LEVELS, dtype=float)
@@ -153,7 +165,8 @@ def process_hour(run: dt.datetime, fh: int) -> bytes:
         np.clip(np.round(regrid_1deg(e) * EDR_SCALE), 0, 255).astype(np.uint8),
         q8(regrid_1deg(u)), q8(regrid_1deg(v)),
         q8(regrid_1deg(f["UGRD:10 m above ground"]))[None], q8(regrid_1deg(f["VGRD:10 m above ground"]))[None],
-        regrid_1deg(storm.astype(np.uint8))[None],
+        # storm cells can be a single 0.5 deg point: keep the strongest one instead of dropping 3 in 4 points
+        regrid_1deg_max(storm.astype(np.uint8))[None],
     ]
     buf = io.BytesIO()
     for pl in planes:
