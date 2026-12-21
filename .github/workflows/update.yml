@@ -24,11 +24,14 @@ jobs:
         run: |
           mkdir -p .cache
           cp .cache/* web/data/ 2>/dev/null || true
-          if [ "${{ github.event.schedule }}" != "7,22,37,52 * * * *" ] || [ ! -f web/data/manifest.json ]; then
-            python -m chopcast.ingest --out web/data
+          # every run asks NOAA for a newer cycle, so a skipped or late scheduled run costs 15 minutes, not 6 hours
+          set +e; python -m chopcast.ingest --out web/data --if-newer; code=$?; set -e
+          if [ "$code" = "0" ]; then
             rm -f .cache/h*.png && cp web/data/h*.png web/data/manifest.json .cache/
             python -m chopcast.history --out web/data --cache .cache/history || echo "history skipped"
             cp web/data/history.* .cache/ 2>/dev/null || true
+          elif [ "$code" != "3" ]; then
+            echo "::warning::forecast ingest failed, keeping the previous run"
           fi
       - name: Observations
         run: |

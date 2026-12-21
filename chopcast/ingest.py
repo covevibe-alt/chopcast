@@ -186,9 +186,19 @@ def main(argv=None):
     ap.add_argument("--out", default="web/data")
     ap.add_argument("--hours", default="0-48:3")
     ap.add_argument("--run", help="YYYYMMDDHH; default = latest complete run")
+    ap.add_argument("--if-newer", action="store_true", help="do nothing when --out already holds this run or a newer one")
     a = ap.parse_args(argv)
     hours = parse_hours(a.hours)
     run = dt.datetime.strptime(a.run, "%Y%m%d%H") if a.run else latest_run(hours[-1])
+    if a.if_newer:
+        try:
+            with open(os.path.join(a.out, "manifest.json")) as fh:
+                have = dt.datetime.strptime(json.load(fh)["run"], "%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, KeyError, ValueError):
+            have = None
+        if have and have >= run:
+            print(f"GFS run {run:%Y-%m-%d %HZ} is already in {a.out}", file=sys.stderr)
+            return 3
     os.makedirs(a.out, exist_ok=True)
     print(f"GFS run {run:%Y-%m-%d %HZ}, hours {hours}", file=sys.stderr)
     for fh in hours:
@@ -217,4 +227,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
