@@ -127,3 +127,92 @@ def test_history_route_stats():
     assert abs(m - 0.1) < 1e-6 and r == 0.0
     plane[:] = 0.3
     assert route_stats(plane, pts)[1] == 1.0
+
+
+def _ridge(low_wind, nlat=41, nlon=120):
+    """0.5 deg box at 30-50N with a north-south ridge (3 km) in the middle, westerly `low_wind` m/s at
+    500-700 hPa and 40 m/s aloft, standard-atmosphere stability."""
+    u, v, t, z, p, _ = _jet(nlat, nlon)
+    lat = np.linspace(30, 50, nlat)
+    x = np.arange(nlon)
+    terrain = 3000 * np.exp(-((x - nlon / 2) / 2) ** 2)[None, :] * np.ones((nlat, 1))
+    u = np.where(p[:, None, None] >= 500, low_wind, 40.0) * np.ones_like(u)
+    return u, v, t, z, p, lat, terrain
+
+
+def test_mountain_waves_need_mountains_and_strong_flow_across_them():
+    from chopcast.turbulence import mountain_wave_edr
+    u, v, t, z, p, lat, terrain = _ridge(30.0)
+    mw = mountain_wave_edr(u, v, t, z, p, lat, 0.5, 0.5, terrain)
+    k370 = list(p).index(250)
+    ridge = mw[k370, 20, 55:66].max()
+    assert 0.22 <= ridge <= 0.34  # strong cross-ridge flow: moderate aloft
+    assert mw[list(p).index(700), 20, 55:66].max() > ridge  # strongest near the terrain
+    assert mw[:, :, :40].max() == 0  # flat ground upstream: nothing
+    assert mountain_wave_edr(u, v, t, z, p, lat, 0.5, 0.5, terrain * 0).max() == 0
+    weak = _ridge(8.0)
+    assert mountain_wave_edr(*weak[:6], 0.5, 0.5, weak[6]).max() == 0  # light wind across the ridge: nothing
+    along = _ridge(30.0)
+    along[1][:] = along[0]  # same speed but blowing along the ridge (southerly)
+    along[0][:] = 0
+    assert mountain_wave_edr(*along[:6], 0.5, 0.5, along[6]).max() < 0.05
+
+
+def test_mountain_waves_leave_flat_terrain_exactly_unchanged():
+    u, v, t, z, p, lat, terrain = _ridge(30.0)
+    e0 = edr(u, v, t, z, p, lat, 0.5, 0.5)
+    e1 = edr(u, v, t, z, p, lat, 0.5, 0.5, terrain=terrain)
+    assert np.array_equal(e0[:, :, :40], e1[:, :, :40])
+    assert np.all(e1 >= e0) and e1[:, :, 60].max() > e0[:, :, 60].max()
+    assert np.array_equal(e0, edr(u, v, t, z, p, lat, 0.5, 0.5, terrain=np.zeros_like(terrain)))
+
+
+def test_half_degree_grid_layout_matches_the_1deg_one():
+    from chopcast.ingest import pack_planes, to_lon180
+    a = np.zeros((361, 720))
+    a[10, 4] = 1  # lat -85, lon 2E
+    b = to_lon180(a)
+    assert np.argwhere(b == 1).tolist() == [[10, 364]]  # column 0 = 180W, so 2E is column 364
+    assert to_lon180(a)[::2, ::2].tolist() == regrid_1deg(a).tolist()  # 1 deg = every other 0.5 deg point
+    L = 12
+    e = np.full((L, 361, 720), 0.2)
+    w = np.zeros((L, 361, 720))
+    raw = pack_planes(e, w, w, w[0], w[0], np.zeros((361, 720), np.uint8), to_lon180, to_lon180)
+    assert len(raw) == (3 * L + 3) * 361 * 720 and raw[0] == 50
+
+
+def _png_rows(png):
+    import struct, zlib
+    w, h = struct.unpack(">II", png[16:24])
+    raw = zlib.decompress(png[png.index(b"IDAT") + 4:png.index(b"IEND") - 8])
+    rows = []
+    for r in range(h):
+        f, line = raw[r * (w + 1)], bytearray(raw[r * (w + 1) + 1:(r + 1) * (w + 1)])
+        if f == 1:
+            for i in range(1, w):
+                line[i] = (line[i] + line[i - 1]) & 255
+        rows.append(bytes(line))
+    return w, h, b"".join(rows)
+
+
+def test_png_sub_filter_is_lossless():
+    import os
+    data = os.urandom(720 * 5)
+    png = png_gray(data, 720, sub=True)
+    assert _png_rows(png) == (720, 5, data)
+    assert _png_rows(png_gray(data, 720)) == (720, 5, data)
+
+
+def test_rebuild_when_the_code_changes(tmp_path):
+    import datetime as dt, json
+    from chopcast.ingest import code_version, is_current
+    run = dt.datetime(2026, 12, 21, 6)
+    code = code_version()
+    assert len(code) == 12
+    assert not is_current(str(tmp_path), run, code)  # nothing there yet
+    (tmp_path / "manifest.json").write_text(json.dumps({"run": "2026-12-21T06:00:00Z", "code": code}))
+    assert is_current(str(tmp_path), run, code)
+    assert not is_current(str(tmp_path), run + dt.timedelta(hours=6), code)  # newer cycle
+    assert not is_current(str(tmp_path), run, "0123456789ab")  # same cycle, other code
+    (tmp_path / "manifest.json").write_text(json.dumps({"run": "2026-12-21T06:00:00Z"}))
+    assert not is_current(str(tmp_path), run, code)  # built before the stamp existed

@@ -47,7 +47,7 @@ ROUTES = [
 
 def band_plane(run: dt.datetime) -> np.ndarray:
     """Roughest EDR in the cruise band at 1 deg, float32 (181, 360)."""
-    raw = process_hour(run, 0)
+    raw = process_hour(run, 0)  # 1 deg planes
     n = len(PRESSURE_LEVELS) * NLAT * NLON
     edr = np.frombuffer(raw[:n], dtype=np.uint8).reshape(len(PRESSURE_LEVELS), NLAT, NLON) / EDR_SCALE
     idx = [PRESSURE_LEVELS.index(p) for p in BAND_HPA]

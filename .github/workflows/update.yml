@@ -17,26 +17,39 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip }
       - run: pip install -r requirements.txt
-      # forecast grids are cached between runs and only rebuilt when a new GFS cycle is out
-      - uses: actions/cache@v4
+      # forecast grids (1 deg h*.png, 0.5 deg hr/h*.png, ~100 MB) are cached between runs and only rebuilt
+      # when a new GFS cycle is out or the grid code changed (manifest "code"); the cache is only saved
+      # after a rebuild, so the 15-minute runs don't upload it again
+      - uses: actions/cache/restore@v4
         with: { path: .cache, key: "gfs-${{ github.run_id }}", restore-keys: "gfs-" }
+      # pilot reports roll over a 6 h window, so obs.json is kept in its own small cache, saved every run
+      - uses: actions/cache@v4
+        with: { path: .obs-cache, key: "obs-${{ github.run_id }}", restore-keys: "obs-" }
       - name: Forecast grids
+        id: grids
         run: |
-          mkdir -p .cache
+          mkdir -p .cache/hr .obs-cache web/data/hr
           cp .cache/* web/data/ 2>/dev/null || true
+          cp .cache/hr/* web/data/hr/ 2>/dev/null || true
+          cp .obs-cache/obs.json web/data/ 2>/dev/null || true
           # every run asks NOAA for a newer cycle, so a skipped or late scheduled run costs 15 minutes, not 6 hours
           set +e; python -m chopcast.ingest --out web/data --if-newer; code=$?; set -e
           if [ "$code" = "0" ]; then
-            rm -f .cache/h*.png && cp web/data/h*.png web/data/manifest.json .cache/
+            rm -f .cache/h*.png .cache/hr/h*.png .cache/obs.json
+            cp web/data/h*.png web/data/manifest.json .cache/ && cp web/data/hr/h*.png .cache/hr/
             python -m chopcast.history --out web/data --cache .cache/history || echo "history skipped"
             cp web/data/history.* .cache/ 2>/dev/null || true
+            echo "rebuilt=1" >> "$GITHUB_OUTPUT"
           elif [ "$code" != "3" ]; then
             echo "::warning::forecast ingest failed, keeping the previous run"
           fi
+      - if: steps.grids.outputs.rebuilt == '1'
+        uses: actions/cache/save@v4
+        with: { path: .cache, key: "gfs-${{ github.run_id }}" }
       - name: Observations
         run: |
           python -m chopcast.obs --out web/data
-          cp web/data/obs.json .cache/   # pilot reports roll over a 6 h window
+          cp web/data/obs.json .obs-cache/
           python -m chopcast.radar --out web/data || echo "radar skipped"
       - uses: actions/upload-pages-artifact@v3
         with: { path: web }

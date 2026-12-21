@@ -128,8 +128,10 @@ CAL_A, CAL_B = 0.495, 1.096
 LOW_HPA, LOW_SPREAD = 575.0, 0.9
 
 
-def edr(u, v, t, z, p_hpa, lat, dlon, dlat) -> np.ndarray:
-    """Weighted mean of remapped diagnostics -> EDR (m^(2/3) s^-1), shape [level, lat, lon]."""
+def edr(u, v, t, z, p_hpa, lat, dlon, dlat, terrain=None) -> np.ndarray:
+    """Weighted mean of remapped diagnostics -> EDR (m^(2/3) s^-1), shape [level, lat, lon].
+    With `terrain` (surface height, m, same lat/lon grid) mountain-wave turbulence is added: the result
+    is the larger of the clear-air and the mountain-wave EDR at each point (see mountain_wave_edr)."""
     ds = diagnostics(u, v, t, z, p_hpa, lat, dlon, dlat)
     acc = None
     wsum = 0.0
@@ -144,7 +146,91 @@ def edr(u, v, t, z, p_hpa, lat, dlon, dlat) -> np.ndarray:
             med = np.median(ln[k][mask])
             ln[k] = med + LOW_SPREAD * (ln[k] - med)
     out = np.exp(ln)
+    if terrain is not None:
+        # GTG combines its CAT and MWT ensembles with a max (Sharman & Pearson 2017): the two come from
+        # different sources, and the MWT part already leans on shear/stability, so adding them would count
+        # the same breaking twice. (Adding dissipation rates, (e1^3 + e2^3)^(1/3), is at most 26% above max.)
+        out = np.maximum(out, mountain_wave_edr(u, v, t, z, p_hpa, lat, dlon, dlat, terrain, ds["iRi"]))
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+# Mountain-wave turbulence (MWT). GFS at 0.5 deg resolves the terrain but hardly the waves, so, like GTG's
+# MWT diagnostics (Sharman, Trier, Lane & Doyle 2012; Sharman & Pearson 2017), the waves are inferred from
+# what drives them: rough terrain, strong flow across it near mountain-top height, and a stable layer that
+# lets them propagate. Each factor runs 0..1:
+#   terrain   T = (max - min surface height within +-1 deg - MW_RNG0) / (MW_RNG1 - MW_RNG0)
+#   flow      W = (cross-barrier 700-500 hPa wind - MW_U0) / (MW_U1 - MW_U0); the cross-barrier part is the
+#               wind along the slope of the terrain (averaged over +-1 deg), its strongest value within +-1 deg
+#   stability S = (N at 700-500 hPa - MW_N0) / (MW_N1 - MW_N0)
+# The waves are strongest up to ~MW_ROTOR above the terrain (rotors, low-level breaking). Higher up they
+# keep MW_ALOFT of that strength and regain the rest where they are likely to break: where the
+# Richardson number is low (shear against stability, Ri < 1 .. 0.25) or the wind across the ridge drops
+# to a critical level (wind at the level, in the low-level direction, <= half the low-level speed).
+#   EDR_mwt = MW_EDR * T * W * S * vertical factor
+# Calibration: MW_EDR is set so the strongest cases (Rockies/Sierra/Alps/Andes with >= 25 m/s across the
+# ridge) reach the top of moderate (0.34) where the waves break and the bottom of moderate (0.22) where
+# they don't; flat land and oceans have T = 0 and keep the clear-air value exactly.
+MW_RNG0, MW_RNG1 = 500.0, 2000.0  # m
+MW_U0, MW_U1 = 12.0, 25.0  # m/s
+MW_N0, MW_N1 = 0.004, 0.010  # 1/s
+MW_ROTOR = 3000.0  # m
+MW_ALOFT = 0.65
+MW_EDR = 0.34
+MW_LOW_HPA = (500, 550, 600, 650, 700)
+
+
+def _box(a: np.ndarray, r: int, op) -> np.ndarray:
+    """Fold `op` (np.maximum, np.minimum or np.add) over a (2r+1)^2 neighbourhood; longitude wraps,
+    latitude clamps."""
+    p = np.concatenate([np.repeat(a[:1], r, 0), a, np.repeat(a[-1:], r, 0)], 0)
+    p = np.concatenate([p[:, p.shape[1] - r:], p, p[:, :r]], 1)
+    h, w = a.shape
+    out = p[:h, :w].copy()
+    for dy in range(2 * r + 1):
+        for dx in range(2 * r + 1):
+            if dy or dx:
+                op(out, p[dy:dy + h, dx:dx + w], out=out)
+    return out
+
+
+def mountain_wave_edr(u, v, t, z, p_hpa, lat, dlon, dlat, terrain, iri=None) -> np.ndarray:
+    """Mountain-wave EDR [level, lat, lon] (0 where there are no mountains or no strong flow across them)."""
+    p_hpa = np.asarray(p_hpa, float)
+    r = max(1, int(round(1.0 / dlat)))  # +-1 deg
+    hs = np.maximum(np.asarray(terrain, float), 0.0)
+    rough = _box(hs, r, np.maximum) - _box(hs, r, np.minimum)
+    gx, gy = _ddx_ddy(_box(hs, r, np.add) / (2 * r + 1) ** 2, lat, dlon, dlat)
+    gm = np.hypot(gx, gy)
+    nx, ny = gx / np.maximum(gm, EPS), gy / np.maximum(gm, EPS)  # unit vector up the slope
+
+    lo = [i for i, p in enumerate(p_hpa) if p in MW_LOW_HPA] or [len(p_hpa) - 1]
+    ul, vl = u[lo].mean(0), v[lo].mean(0)
+    # the strongest cross-slope wind within +-1 deg: crests and valley floors have no slope of their own
+    cross = _box(np.abs(ul * nx + vl * ny), r, np.maximum)
+    theta = t * (1000.0 / p_hpa[:, None, None]) ** 0.2857
+    top, bot = min(lo), max(lo)
+    dz = np.maximum(z[top] - z[bot], 100.0)
+    n2 = G / (0.5 * (theta[top] + theta[bot])) * (theta[top] - theta[bot]) / dz
+    nbv = np.sqrt(np.maximum(n2, 0.0))
+
+    ramp = lambda x, a, b: np.clip((x - a) / (b - a), 0.0, 1.0)
+    base = ramp(rough, MW_RNG0, MW_RNG1) * ramp(cross, MW_U0, MW_U1) * ramp(nbv, MW_N0, MW_N1)
+    out = np.zeros(u.shape, np.float32)
+    if not base.any():
+        return out
+    if iri is None:
+        iri = diagnostics(u, v, t, z, p_hpa, lat, dlon, dlat)["iRi"]
+    spd_l = np.maximum(np.hypot(ul, vl), EPS)
+    for k in range(len(p_hpa)):
+        above = z[k] - hs
+        # wind at this level in the direction of the low-level flow; a critical level where it fades out
+        along = (u[k] * ul + v[k] * vl) / spd_l
+        crit = np.clip(1.0 - along / (0.5 * spd_l), 0.0, 1.0)  # 0 at half the low-level speed, 1 at zero
+        brk = np.maximum(ramp(iri[k], 1.0, 4.0), crit)
+        aloft = MW_ALOFT + (1 - MW_ALOFT) * brk
+        vert = np.where(above <= MW_ROTOR, 1.0, aloft)
+        out[k] = MW_EDR * base * vert
+    return out
 
 
 def storm_index(cape: np.ndarray, cprat_mm_h: np.ndarray) -> np.ndarray:

@@ -11,6 +11,10 @@ Output (in --out, default ./web/data):
                              u[L], v[L]  (int8, m/s)
                              u10, v10 (int8, m/s), storm (uint8 0..3)
   L levels = PRESSURE_LEVELS, grid = 1 deg, lat -90..90 (181), lon -180..179 (360)
+  hr/h{FFF}.png            the same planes, order and encoding at 0.5 deg: 720 px wide, each plane 361 rows
+                           (lat -90..90 step 0.5, row 0 = south) x 720 columns (lon -180..179.5 step 0.5,
+                           column 0 = 180W), so point (j, i) is lat -90 + 0.5 j, lon -180 + 0.5 i, exactly
+                           like the 1 deg files with half the step. EDR there is only lightly smoothed.
 
 Usage: python -m chopcast.ingest [--out web/data] [--hours 0-48:3] [--run 2026122000]
 """
@@ -19,6 +23,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -34,8 +39,22 @@ from .turbulence import edr as compute_edr, storm_index
 BUCKET = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 PRESSURE_LEVELS = [150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700]
 UPPER_VARS = ["UGRD", "VGRD", "TMP", "HGT"]
-SURFACE = [("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"), ("CAPE", "surface"), ("CPRAT", "surface")]
+SURFACE = [("UGRD", "10 m above ground"), ("VGRD", "10 m above ground"), ("CAPE", "surface"), ("CPRAT", "surface"),
+           ("HGT", "surface")]  # model terrain height, for mountain waves
 EDR_SCALE = 250.0  # uint8 -> EDR
+HR_DIR = "hr"  # 0.5 deg copies of the grids, under --out
+HR_SMOOTH_CENTRE = 0.8  # 0.5 deg EDR: 80% own value, 5% from each neighbour (1 deg uses 50%/12.5%)
+
+
+def code_version() -> str:
+    """Hash of the code that shapes the grids. Stored in manifest.json, so a change to it forces a
+    rebuild even when no newer GFS cycle is out (see --if-newer)."""
+    h = hashlib.sha256()
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("ingest.py", "turbulence.py"):
+        with open(os.path.join(here, name), "rb") as fp:
+            h.update(fp.read())
+    return h.hexdigest()[:12]
 
 
 def _get(url: str, rng: tuple[int, int] | None = None, tries: int = 4) -> bytes:
@@ -131,6 +150,11 @@ def regrid_1deg(a: np.ndarray) -> np.ndarray:
     return np.roll(a, 180, axis=-1)
 
 
+def to_lon180(a: np.ndarray) -> np.ndarray:
+    """0.5 deg grid with lon 0..359.5 -> lon -180..179.5 (column 0 = 180W), nothing thinned."""
+    return np.roll(a, a.shape[-1] // 2, axis=-1)
+
+
 def regrid_1deg_max(a: np.ndarray) -> np.ndarray:
     """Like regrid_1deg, but each 1 deg point takes the maximum of the 0.5 deg points within +-0.5 deg
     (a 3x3 window centred on it, so nothing shifts), for fields where a small strong cell must survive
@@ -143,30 +167,18 @@ def regrid_1deg_max(a: np.ndarray) -> np.ndarray:
     return regrid_1deg(m)
 
 
-def process_hour(run: dt.datetime, fh: int) -> bytes:
-    f = fetch_hour(run, fh)
-    p = np.array(PRESSURE_LEVELS, dtype=float)
-    u = np.stack([f[f"UGRD:{x}"] for x in PRESSURE_LEVELS])
-    v = np.stack([f[f"VGRD:{x}"] for x in PRESSURE_LEVELS])
-    t = np.stack([f[f"TMP:{x}"] for x in PRESSURE_LEVELS])
-    z = np.stack([f[f"HGT:{x}"] for x in PRESSURE_LEVELS])
-    lat = np.linspace(-90, 90, u.shape[1])
-    e = compute_edr(u, v, t, z, p, lat, 0.5, 0.5)
-    # smooth a little before thinning to 1 deg so isolated spikes don't alias
-    e = 0.5 * e + 0.125 * (np.roll(e, 1, -1) + np.roll(e, -1, -1) + np.roll(e, 1, -2) + np.roll(e, -1, -2))
+def _smooth(e: np.ndarray, centre: float) -> np.ndarray:
+    """5-point smoother over lat/lon: centre weight `centre`, the rest shared by the 4 neighbours."""
+    side = (1.0 - centre) / 4
+    return centre * e + side * (np.roll(e, 1, -1) + np.roll(e, -1, -1) + np.roll(e, 1, -2) + np.roll(e, -1, -2))
 
-    cape = f["CAPE:surface"]
-    # the analysis (f000) carries no precipitation rate; treat it as dry
-    cprat = f["CPRAT:surface"] * 3600.0 if "CPRAT:surface" in f else np.zeros_like(cape)  # kg m-2 s-1 -> mm/h
-    storm = storm_index(cape, cprat)
 
+def pack_planes(e, u, v, u10, v10, storm, regrid, regrid_max) -> bytes:
     q8 = lambda x: np.clip(np.round(x), -127, 127).astype(np.int8)
     planes = [
-        np.clip(np.round(regrid_1deg(e) * EDR_SCALE), 0, 255).astype(np.uint8),
-        q8(regrid_1deg(u)), q8(regrid_1deg(v)),
-        q8(regrid_1deg(f["UGRD:10 m above ground"]))[None], q8(regrid_1deg(f["VGRD:10 m above ground"]))[None],
-        # storm cells can be a single 0.5 deg point: keep the strongest one instead of dropping 3 in 4 points
-        regrid_1deg_max(storm.astype(np.uint8))[None],
+        np.clip(np.round(regrid(e) * EDR_SCALE), 0, 255).astype(np.uint8),
+        q8(regrid(u)), q8(regrid(v)), q8(regrid(u10))[None], q8(regrid(v10))[None],
+        regrid_max(storm.astype(np.uint8))[None],
     ]
     buf = io.BytesIO()
     for pl in planes:
@@ -174,18 +186,71 @@ def process_hour(run: dt.datetime, fh: int) -> bytes:
     return buf.getvalue()
 
 
-def png_gray(data: bytes, width: int = 360) -> bytes:
+def process_hour(run: dt.datetime, fh: int, hr: bool = False):
+    """Planes of one forecast hour at 1 deg (bytes); with hr=True, (1 deg bytes, 0.5 deg bytes)."""
+    f = fetch_hour(run, fh)
+    p = np.array(PRESSURE_LEVELS, dtype=float)
+    u = np.stack([f[f"UGRD:{x}"] for x in PRESSURE_LEVELS])
+    v = np.stack([f[f"VGRD:{x}"] for x in PRESSURE_LEVELS])
+    t = np.stack([f[f"TMP:{x}"] for x in PRESSURE_LEVELS])
+    z = np.stack([f[f"HGT:{x}"] for x in PRESSURE_LEVELS])
+    lat = np.linspace(-90, 90, u.shape[1])
+    e = compute_edr(u, v, t, z, p, lat, 0.5, 0.5, terrain=f.get("HGT:surface"))
+
+    cape = f["CAPE:surface"]
+    # the analysis (f000) carries no precipitation rate; treat it as dry
+    cprat = f["CPRAT:surface"] * 3600.0 if "CPRAT:surface" in f else np.zeros_like(cape)  # kg m-2 s-1 -> mm/h
+    storm = storm_index(cape, cprat)
+    u10, v10 = f["UGRD:10 m above ground"], f["VGRD:10 m above ground"]
+
+    # 1 deg: smooth a little before thinning so isolated spikes don't alias; storm cells can be a single
+    # 0.5 deg point, so keep the strongest one instead of dropping 3 in 4 points
+    lo = pack_planes(_smooth(e, 0.5), u, v, u10, v10, storm, regrid_1deg, regrid_1deg_max)
+    if not hr:
+        return lo
+    # 0.5 deg: nothing is thinned, so only a light touch against single-cell noise
+    return lo, pack_planes(_smooth(e, HR_SMOOTH_CENTRE), u, v, u10, v10, storm, to_lon180, to_lon180)
+
+
+
+def png_gray(data: bytes, width: int = 360, sub: bool = False) -> bytes:
     """Pack raw bytes as a lossless 8-bit grayscale PNG (one byte per pixel, `width` per row).
-    Static hosts serve PNG everywhere, it deflates well, and browsers decode it natively."""
+    Static hosts serve PNG everywhere, it deflates well, and browsers decode it natively.
+    sub=True stores each row as differences from the pixel to its left (PNG filter 1): the decoded
+    bytes are the same, the file ~15% smaller for smooth fields."""
     import struct, zlib
 
     if len(data) % width:
         raise ValueError("data length must be a multiple of width")
     h = len(data) // width
-    raw = b"".join(b"\x00" + data[r * width:(r + 1) * width] for r in range(h))  # filter 0 per row
+    if sub:
+        a = np.frombuffer(data, np.uint8).reshape(h, width)
+        d = a.copy()
+        d[:, 1:] = a[:, 1:] - a[:, :-1]  # uint8 arithmetic wraps mod 256, as PNG expects
+        raw = np.hstack([np.ones((h, 1), np.uint8), d]).tobytes()
+    else:
+        raw = b"".join(b"\x00" + data[r * width:(r + 1) * width] for r in range(h))  # filter 0 per row
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, h, 8, 0, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _write(path: str, data: bytes) -> int:
+    with open(path + ".tmp", "wb") as fp:
+        fp.write(data)
+    os.replace(path + ".tmp", path)
+    return len(data)
+
+
+def is_current(out: str, run: dt.datetime, code: str) -> bool:
+    """True when `out` already holds this GFS run (or a newer one) built by the same code."""
+    try:
+        with open(os.path.join(out, "manifest.json")) as fh:
+            m = json.load(fh)
+        have = dt.datetime.strptime(m["run"], "%Y-%m-%dT%H:%M:%SZ")
+    except (OSError, KeyError, ValueError):
+        return False
+    return have >= run and m.get("code") == code
 
 
 def parse_hours(s: str) -> list[int]:
@@ -199,30 +264,23 @@ def main(argv=None):
     ap.add_argument("--out", default="web/data")
     ap.add_argument("--hours", default="0-48:3")
     ap.add_argument("--run", help="YYYYMMDDHH; default = latest complete run")
-    ap.add_argument("--if-newer", action="store_true", help="do nothing when --out already holds this run or a newer one")
+    ap.add_argument("--if-newer", action="store_true",
+                    help="do nothing when --out already holds this run or a newer one, built by the same code")
     a = ap.parse_args(argv)
     hours = parse_hours(a.hours)
     run = dt.datetime.strptime(a.run, "%Y%m%d%H") if a.run else latest_run(hours[-1])
-    if a.if_newer:
-        try:
-            with open(os.path.join(a.out, "manifest.json")) as fh:
-                have = dt.datetime.strptime(json.load(fh)["run"], "%Y-%m-%dT%H:%M:%SZ")
-        except (OSError, KeyError, ValueError):
-            have = None
-        if have and have >= run:
-            print(f"GFS run {run:%Y-%m-%d %HZ} is already in {a.out}", file=sys.stderr)
-            return 3
-    os.makedirs(a.out, exist_ok=True)
-    print(f"GFS run {run:%Y-%m-%d %HZ}, hours {hours}", file=sys.stderr)
+    code = code_version()
+    if a.if_newer and is_current(a.out, run, code):
+        print(f"GFS run {run:%Y-%m-%d %HZ} is already in {a.out}, built by this code ({code})", file=sys.stderr)
+        return 3
+    os.makedirs(os.path.join(a.out, HR_DIR), exist_ok=True)
+    print(f"GFS run {run:%Y-%m-%d %HZ}, hours {hours}, code {code}", file=sys.stderr)
     for fh in hours:
         t0 = time.time()
-        data = process_hour(run, fh)
-        png = png_gray(data)
-        tmp = os.path.join(a.out, f"h{fh:03d}.png.tmp")
-        with open(tmp, "wb") as fp:
-            fp.write(png)
-        os.replace(tmp, os.path.join(a.out, f"h{fh:03d}.png"))
-        print(f"  f{fh:03d}: {len(png)/1e6:.1f} MB in {time.time()-t0:.0f}s", file=sys.stderr)
+        lo, hi = process_hour(run, fh, hr=True)
+        n1 = _write(os.path.join(a.out, f"h{fh:03d}.png"), png_gray(lo, 360))
+        n2 = _write(os.path.join(a.out, HR_DIR, f"h{fh:03d}.png"), png_gray(hi, 720, sub=True))
+        print(f"  f{fh:03d}: {n1/1e6:.1f} MB + {n2/1e6:.1f} MB (0.5 deg) in {time.time()-t0:.0f}s", file=sys.stderr)
     manifest = {
         "run": run.strftime("%Y-%m-%dT%H:00:00Z"),
         "hours": hours,
@@ -231,6 +289,9 @@ def main(argv=None):
         "format": "png-gray8, 360 bytes per row",
         "planes": ["edr*L uint8 /%g" % EDR_SCALE, "u*L int8 m/s", "v*L int8 m/s", "u10 int8", "v10 int8", "storm uint8"],
         "edr_scale": EDR_SCALE,
+        # same planes at 0.5 deg in hr/h{FFF}.png: 720 bytes per row, 361 x 720 per plane, lat0 -90, lon0 -180
+        "hr": {"res": 0.5, "path": HR_DIR + "/"},
+        "code": code,
         "source": "NOAA GFS 0.5 deg via NOAA Open Data Dissemination (AWS)",
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
