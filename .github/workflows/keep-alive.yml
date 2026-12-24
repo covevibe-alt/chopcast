@@ -1,0 +1,34 @@
+name: Keep alive
+
+# GitHub switches off the schedule of a public repository after 60 days without a commit.
+# Looks once a week, and commits today's date only when the last commit is 25 days old or more: about one commit a month.
+on:
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      now:
+        description: Commit now, whatever the age of the last commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: |
+          days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "last commit: $days days ago"
+          if [ "$days" -lt 25 ] && [ "${{ inputs.now }}" != "true" ]; then exit 0; fi
+          date -u +%F > .github/last-alive
+          git add .github/last-alive
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Keep the forecast schedule alive"
+          git push origin HEAD:main
