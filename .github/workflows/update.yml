@@ -60,3 +60,16 @@ jobs:
     steps:
       - id: d
         uses: actions/deploy-pages@v4
+  # the clock (clock.yml) starts this job every half hour; when it stands still, this starts it again
+  clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { actions: write }
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - run: |
+          for s in waiting queued in_progress pending; do
+            n=$(gh api "repos/$GH_REPO/actions/workflows/clock.yml/runs?status=$s" --jq .total_count) || n=0
+            if [ "$n" -gt 0 ]; then echo "the clock runs ($s)"; exit 0; fi
+          done
+          gh workflow run clock.yml --ref main

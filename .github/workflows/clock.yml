@@ -1,0 +1,50 @@
+name: Clock
+
+# Starts the forecast update every half hour. GitHub's own schedule can skip hours, so this one keeps itself going:
+# it waits (the environment "clock" has a wait timer of 30 minutes, no machine runs meanwhile), starts the update and then itself again.
+# There is never more than one: a second one waits its turn and is replaced. When it stands still, any update that runs,
+# GitHub's schedule or a push to a branch claude/wake-* starts it again.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "13,43 * * * *"
+  push:
+    branches: ["claude/wake-*"]
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: ${{ github.event_name == 'push' && format('wake-{0}', github.run_id) || 'clock' }}
+  cancel-in-progress: false
+
+jobs:
+  # a push to claude/wake-*: update now, and make sure the clock runs
+  wake:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", BRANCH: "${{ github.ref_name }}" }
+    steps:
+      - run: |
+          gh workflow run update.yml --ref main
+          gh workflow run clock.yml --ref main
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$BRANCH" || true
+
+  tick:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: clock
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - name: Start the update, and the next tick
+        run: |
+          start() { for n in 1 2 3 4 5; do gh workflow run "$1" --ref main && return 0; sleep $((n * 20)); done; return 1; }
+          bad=0
+          start clock.yml || bad=1
+          start update.yml || bad=1
+          # once a day: keep-alive decides by itself whether a commit is needed
+          if [ "$(date -u +%H)" = "05" ] && [ "$(date -u +%M)" -lt 35 ]; then start keep-alive.yml || true; fi
+          exit $bad
